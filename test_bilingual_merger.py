@@ -267,4 +267,51 @@ def test_column_g_skipped_if_already_filled(real):
     assert out["Sheet1"]["G11"].value == src["Sheet1"]["G11"].value
 
 
+KEMAS_ID = r"c:\MAGANGHUB\HELVA\3. Karakteristik bahan kemas indo.xlsx"
+KEMAS_EN = r"c:\MAGANGHUB\HELVA\4. Karakteristik bahan kemas.id.en.xlsx"
+HAVE_KEMAS = os.path.exists(KEMAS_ID) and os.path.exists(KEMAS_EN)
+
+
+def test_packaging_files_merge():
+    if not HAVE_KEMAS:
+        pytest.skip("File kemas asli tidak tersedia")
+    with open(KEMAS_ID, "rb") as f1, open(KEMAS_EN, "rb") as f2:
+        id_bytes, en_bytes = f1.read(), f2.read()
+
+    res = bm.process_excel(id_bytes, en_bytes, id_name="3. Karakteristik bahan kemas indo.xlsx")
+    assert res.stats["sheets_processed"] == 2
+    assert res.stats["materials_checked"] > 0
+    assert res.stats["cells_completed"] > 0
+
+    wb = openpyxl.load_workbook(io.BytesIO(res.output_bytes), data_only=False)
+    assert "Packaging " in wb.sheetnames
+    ws = wb["Packaging "]
+
+    # Header baris 9 terdeteksi dan digabung bilingual
+    assert ws.cell(9, 1).value == "NO"
+    assert "Nama bahan kemas / Name of packaging material" in str(ws.cell(9, 2).value)
+    assert "Deskripsi bahan kemas / Description of packaging materials" in str(ws.cell(9, 3).value)
+    assert "Bahan penyusun / Ingredients" in str(ws.cell(9, 4).value)
+
+    # Baris 11 (No 1) terisi bilingual
+    assert str(ws.cell(11, 1).value) == "1"
+    assert "Kantong PET / LLDPE / PET / LLDPE bags" in str(ws.cell(11, 2).value)
+    # Origin & Umur Simpan terisi bilingual
+    assert "Lokal / Local" in str(ws.cell(11, 7).value)
+    assert "12 Bulan / 12 Months" in str(ws.cell(11, 9).value)
+    # Regulasi tunggal digabung bilingual
+    assert ws.cell(11, 6).value == "Perka BPOM No. 20 Tahun 2019 / BPOM Regulation No. 20 of 2019"
+
+    # Food safety memiliki bullet points kimia bilingual
+    fs_val = str(ws.cell(11, 5).value)
+    assert "- Batas Maksimum Migrasi Total 60 bpj atau 10mg/ dm2 / Maximum Total Migration Limit 60 ppm or 10mg/ dm2" in fs_val
+
+    # Deskripsi terstruktur baris 16 terformat per seksi & per ukuran bilingual
+    desc_val = str(ws.cell(16, 3).value)
+    assert "Kantong yang berbahan HDPE berwarna cokelat untuk proses repacking tepung dengan ukuran :/" in desc_val
+    assert "Brown HDPE bags for flour repacking process with dimensions:" in desc_val
+    assert "Uk. 400x550 mm/\n Size 400x550 mm" in desc_val or "Uk. 400x550 mm/" in desc_val
+
+
+
 

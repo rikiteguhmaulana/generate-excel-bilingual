@@ -7,7 +7,7 @@ Jalankan:  streamlit run app.py
 import pandas as pd
 import streamlit as st
 
-from bilingual_merger import OUTPUT_FILENAME, ValidationError, process_excel
+from bilingual_merger import OUTPUT_FILENAME, ValidationError, process_excel, get_output_filename
 
 st.set_page_config(page_title="Penggabung Excel Bilingual", page_icon="📑", layout="wide")
 
@@ -42,11 +42,12 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.markdown('<p class="app-title">📑 Penggabung Excel Bilingual — Karakteristik Bahan Baku</p>',
+st.markdown('<p class="app-title">📑 Penggabung Excel Bilingual — Karakteristik Bahan Baku & Kemasan</p>',
             unsafe_allow_html=True)
-st.markdown('<p class="app-sub">Menggabungkan file Bahasa Indonesia dan Bahasa Inggris menjadi format '
+st.markdown('<p class="app-sub">Menggabungkan file Bahasa Indonesia dan Bahasa Inggris (Karakteristik Bahan Baku, '
+            'Penolong, BTP, maupun Bahan Kemas) menjadi format '
             '<b>Bahasa Indonesia / <i>English</i></b> (bagian teks Bahasa Inggris otomatis diformat <i>italic</i>) '
-            'dengan tetap mempertahankan format, merge cells, dan layout Excel asli.</p>',
+            'dengan menyesuaikan struktur kolom & header secara dinamis serta mempertahankan layout Excel asli.</p>',
             unsafe_allow_html=True)
 
 with st.sidebar:
@@ -64,7 +65,8 @@ with st.sidebar:
         "6. Keduanya kosong → kosong\n"
         "7. Isi sama → ditulis sekali\n\n"
         "✨ **Khusus Bahasa Inggris diformat miring (*italic*)** secara otomatis menggunakan Excel Rich Text.\n\n"
-        "Baris dicocokkan berdasarkan **nomor bahan baku (kolom B)**. "
+        "Baris dicocokkan otomatis berdasarkan **nomor urut (NO)** bahan baku / bahan kemas. "
+        "Posisi kolom & baris header dideteksi secara dinamis.\n\n"
         "Tidak ada penerjemahan otomatis."
     )
 
@@ -116,7 +118,7 @@ if result and st.session_state.get("source_names") == ((id_file.name, en_file.na
     s = result.stats
     m = st.columns(6)
     m[0].metric("Sheet diproses", s.get("sheets_processed", 0))
-    m[1].metric("Bahan baku diperiksa", s.get("materials_checked", 0))
+    m[1].metric("Item bahan diperiksa", s.get("materials_checked", 0))
     m[2].metric("Sel dilengkapi", s.get("cells_completed", 0))
     m[3].metric("Sudah bilingual (dilewati)", s.get("bilingual_skip", 0))
     m[4].metric("Sel kosong", s.get("empty", 0))
@@ -154,10 +156,11 @@ if result and st.session_state.get("source_names") == ((id_file.name, en_file.na
 
     # ------------------------------------------------------------ Bagian 4: Download
     st.subheader("4️⃣ Download Hasil")
+    dl_filename = get_output_filename(id_file.name if id_file else None)
     st.download_button(
-        "DOWNLOAD HASIL EXCEL (.XLSX)",
+        f"DOWNLOAD HASIL EXCEL ({dl_filename})",
         data=result.output_bytes,
-        file_name=OUTPUT_FILENAME,
+        file_name=dl_filename,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
         use_container_width=True,

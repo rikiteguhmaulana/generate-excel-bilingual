@@ -11,6 +11,7 @@ Prinsip utama:
 from __future__ import annotations
 
 import io
+import os
 import re
 import zipfile
 from collections import Counter, defaultdict
@@ -98,10 +99,23 @@ class RowMatch:
     en_row: int
 
 
+def get_output_filename(id_name: str | None = None) -> str:
+    """Menghasilkan nama file hasil penggabungan bilingual berdasarkan nama file sumber Indonesia."""
+    if id_name:
+        clean = os.path.basename(id_name)
+        base = os.path.splitext(clean)[0]
+        base = re.sub(r"\.id\.en$", "", base, flags=re.I)
+        base = re.sub(r"\.en$", "", base, flags=re.I)
+        return f"{base}_BILINGUAL.xlsx"
+    return OUTPUT_FILENAME
+
+
 @dataclass
 class RowMatchResult:
     id_header_row: int | None
     en_header_row: int | None
+    id_number_col: int = 2
+    en_number_col: int = 2
     matches: list[RowMatch] = field(default_factory=list)
     unmatched_id: list[tuple] = field(default_factory=list)     # (key, row)
     unmatched_en: list[tuple] = field(default_factory=list)     # (key, row)
@@ -177,13 +191,15 @@ def _is_files_swapped(id_bytes: bytes, en_bytes: bytes, id_name: str | None, en_
         # Sheet1 (ID tanpa spasi) vs Sheet 1 (EN dengan spasi)
         if "Sheet 1" in wb1.sheetnames and "Sheet1" in wb2.sheetnames:
             return True
-        # Cek header sel C9
+        # Cek header kolom bahan baku / bahan kemas
         sh1 = wb1[wb1.sheetnames[0]]
         sh2 = wb2[wb2.sheetnames[0]]
-        v1 = str(sh1.cell(9, 3).value or "").strip().lower()
-        v2 = str(sh2.cell(9, 3).value or "").strip().lower()
-        if v1 == "name of raw material" and ("nama" in v2 or " / " in v2):
-            return True
+        for r_idx in range(7, 12):
+            for c_idx in range(1, 5):
+                v1 = str(sh1.cell(r_idx, c_idx).value or "").strip().lower()
+                v2 = str(sh2.cell(r_idx, c_idx).value or "").strip().lower()
+                if v1.startswith("name of") and ("nama" in v2 or " / " in v2):
+                    return True
     except Exception:
         pass
     return False
@@ -394,13 +410,37 @@ def merge_food_safety_text(id_text: str, en_text: str) -> str:
     seq_mapping = extract_en_mapping_sequential(id_text, en_text)
     regex_mapping = extract_en_mapping(en_text)
     en_mapping = {**regex_mapping, **seq_mapping}
+
+    id_bullets = [re.sub(r"\s+", " ", b).strip() for b in re.findall(r"-\s*(.+?)(?=(?:\n\s*-\s*|\n\s*\n|\n\s*[A-Z]|$))", id_text, re.S)]
+    en_bullets = [re.sub(r"\s+", " ", b).strip() for b in re.findall(r"-\s*(.+?)(?=(?:\s+-\s*|\n\s*-\s*|\n\s*\n|\n\s*[A-Z]|\s+Physical:|\s+Chemical:|\s+Biology:|$))", en_text, re.S)]
+    bullet_idx = 0
+    in_bullet = False
+
     lines = id_text.split("\n")
     out_lines = []
 
     for raw_line in lines:
         line = raw_line.strip()
         if not line:
+            in_bullet = False
             out_lines.append("")
+            continue
+
+        # 0. Bullet points (misal pada karakteristik bahan kemas: - Batas Maksimum Migrasi...)
+        if line.startswith("-"):
+            in_bullet = True
+            if bullet_idx < len(id_bullets) and bullet_idx < len(en_bullets):
+                b_id = id_bullets[bullet_idx]
+                b_en = en_bullets[bullet_idx]
+                bullet_idx += 1
+                if b_id.lower() == b_en.lower() or b_en.lower() in b_id.lower():
+                    out_lines.append(f"- {b_id}")
+                else:
+                    out_lines.append(f"- {b_id} / {b_en}")
+            else:
+                out_lines.append(line)
+            continue
+        if in_bullet:
             continue
 
         # Jika baris sudah memuat pemisah bilingual ' / ', pertahankan
@@ -416,7 +456,7 @@ def merge_food_safety_text(id_text: str, en_text: str) -> str:
             out_lines.append(f"{hdr}:")
             continue
 
-        # 2. "Fisik : Negatif" / "Fisik : N/A" / "Fisik : negatif"
+        # 2. "Fisik : Negatif" / "Fisik : N/A" / "Fisik : negatif" / "Fisik : Tidak adanya..."
         m_fisik = re.match(r"^(Fisik|Fisika)\s*:\s*(.+)$", line, re.I)
         if m_fisik:
             hdr = SECTION_HEADER_MAP.get(m_fisik.group(1).lower(), "Fisik / Physical")
@@ -426,6 +466,12 @@ def merge_food_safety_text(id_text: str, en_text: str) -> str:
                 out_lines.append(f"{hdr}: {val} / Negative" if val == "Negatif" else f"{hdr}: {val} / negative")
             elif v_low == "n/a":
                 out_lines.append(f"{hdr}: N/A")
+            elif "fisik" in en_mapping:
+                en_fisik = en_mapping["fisik"]
+                if en_fisik.lower() != v_low and v_low not in en_fisik.lower():
+                    out_lines.append(f"{hdr}: {val} / {en_fisik}")
+                else:
+                    out_lines.append(f"{hdr}: {val}")
             else:
                 out_lines.append(f"{hdr}: {val}")
             continue
@@ -509,6 +555,13 @@ def merge_food_safety_text(id_text: str, en_text: str) -> str:
 
 def _line_to_rich_text_parts(line: str, if_id: InlineFont, if_en: InlineFont) -> list[TextBlock]:
     """Membagi satu baris keamanan pangan menjadi TextBlock (ID normal, EN italic)."""
+    # Pattern: "- A / B" (bullet point)
+    m_bullet = re.match(r"^-\s*(.+?)\s+/\s+(.+)$", line)
+    if m_bullet:
+        return [
+            TextBlock(font=if_id, text=f"- {m_bullet.group(1)} / "),
+            TextBlock(font=if_en, text=m_bullet.group(2)),
+        ]
     # Pattern: "X / Y: A / B"
     m_double = re.match(r"^(.+?)\s*/\s*(.+?):\s*(.+?)\s+/\s+(.+)$", line)
     if m_double:
@@ -550,15 +603,20 @@ def _line_to_rich_text_parts(line: str, if_id: InlineFont, if_en: InlineFont) ->
     return [TextBlock(font=if_id, text=line)]
 
 
-def text_to_food_safety_rich_text(text: str, cell_font=None) -> CellRichText:
-    """Mengonversi teks multi-baris (keamanan pangan atau regulasi) menjadi CellRichText dengan teks Inggris miring."""
+def _font_pair(cell_font=None) -> tuple[InlineFont, InlineFont]:
     font_name = getattr(cell_font, "rFont", None) or getattr(cell_font, "name", "Arial") or "Arial"
     font_sz = getattr(cell_font, "sz", 11.0) or 11.0
     is_bold = bool(getattr(cell_font, "b", False))
     color = getattr(cell_font, "color", None)
+    return (
+        InlineFont(rFont=font_name, sz=font_sz, b=is_bold, i=False, color=color),
+        InlineFont(rFont=font_name, sz=font_sz, b=is_bold, i=True, color=color),
+    )
 
-    if_id = InlineFont(rFont=font_name, sz=font_sz, b=is_bold, i=False, color=color)
-    if_en = InlineFont(rFont=font_name, sz=font_sz, b=is_bold, i=True, color=color)
+
+def text_to_food_safety_rich_text(text: str, cell_font=None) -> CellRichText:
+    """Mengonversi teks multi-baris (keamanan pangan atau regulasi) menjadi CellRichText dengan teks Inggris miring."""
+    if_id, if_en = _font_pair(cell_font)
 
     lines = text.split("\n")
     blocks = []
@@ -764,18 +822,12 @@ def is_already_bilingual(id_text: str, en_text: str) -> bool:
     if en_flat and en_flat in id_flat:
         return True
 
-    id_has_spaced = bool(_SPACED_SLASH.search(id_text))
-    if id_has_spaced and _SPACED_SLASH.search(en_text):
-        for seg in re.split(r"\s+/\s+", en_text):
-            seg_flat = _flat(seg)
-            if len(re.sub(r"\d", "", seg_flat)) >= 3 and seg_flat in id_flat:
-                return True
-
     en_tokens, id_tokens = _tokens(en_text), _tokens(id_text)
     if en_tokens and _coverage(en_tokens, id_tokens) >= COVERAGE_THRESHOLD \
             and len(id_text) >= LENGTH_RATIO_THRESHOLD * len(en_text):
         return True
 
+    id_has_spaced = bool(_SPACED_SLASH.search(id_text))
     if id_has_spaced:
         for line in id_text.split("\n"):
             parts = re.split(r"\s+/\s+", line)
@@ -817,7 +869,7 @@ def merge_bilingual_text(id_value, en_value) -> MergeResult:
 # --------------------------------------------------------------------------------------
 # 6. Pencocokan baris berdasarkan nomor
 # --------------------------------------------------------------------------------------
-_FORMULA_REF = re.compile(r"^=\s*\$?B\$?(\d+)\s*(?:([+-])\s*(\d+(?:\.\d+)?))?\s*$", re.I)
+_FORMULA_REF = re.compile(r"^=\s*\$?([A-Za-z]+)\$?(\d+)\s*(?:([+-])\s*(\d+(?:\.\d+)?))?\s*$", re.I)
 
 
 def _as_number(value):
@@ -832,19 +884,34 @@ def _as_number(value):
     return None
 
 
-def _material_numbers(ws: Worksheet, ws_values: Worksheet) -> dict[int, object]:
-    """Nomor per baris pada kolom B. Pakai nilai cache; jika kosong, evaluasi formula
-    sederhana seperti '=B11+1'."""
+def _find_header_info(ws: Worksheet) -> tuple[int | None, int | None]:
+    """Mencari baris header dan nomor kolom 'NO' (1-based) secara dinamis."""
+    for r in range(1, min(ws.max_row, HEADER_SEARCH_ROWS) + 1):
+        for c in range(1, min(ws.max_column + 1, 10)):
+            v = ws.cell(r, c).value
+            if isinstance(v, str) and v.strip().rstrip(".").casefold() in {"no", "nomor", "number"}:
+                return r, c
+    return None, None
+
+
+def _find_header_row(ws: Worksheet) -> int | None:
+    r, _ = _find_header_info(ws)
+    return r
+
+
+def _material_numbers(ws: Worksheet, ws_values: Worksheet, number_col: int = NUMBER_COL) -> dict[int, object]:
+    """Nomor per baris pada kolom number_col. Pakai nilai cache; jika kosong, evaluasi formula
+    sederhana seperti '=B11+1' atau '=A11+1'."""
     numbers: dict[int, object] = {}
     for r in range(1, ws.max_row + 1):
-        raw = ws.cell(r, NUMBER_COL).value
-        num = _as_number(ws_values.cell(r, NUMBER_COL).value)
+        raw = ws.cell(r, number_col).value
+        num = _as_number(ws_values.cell(r, number_col).value)
         if num is None and isinstance(raw, str) and raw.startswith("="):
             m = _FORMULA_REF.match(raw)
-            if m and int(m.group(1)) in numbers:
-                base = numbers[int(m.group(1))]
-                delta = float(m.group(3)) if m.group(3) else 0
-                val = base + delta if m.group(2) != "-" else base - delta
+            if m and int(m.group(2)) in numbers:
+                base = numbers[int(m.group(2))]
+                delta = float(m.group(4)) if m.group(4) else 0
+                val = base + delta if m.group(3) != "-" else base - delta
                 num = int(val) if float(val).is_integer() else val
         elif num is None:
             num = _as_number(raw)
@@ -853,33 +920,25 @@ def _material_numbers(ws: Worksheet, ws_values: Worksheet) -> dict[int, object]:
     return numbers
 
 
-def _find_header_row(ws: Worksheet) -> int | None:
-    for r in range(1, min(ws.max_row, HEADER_SEARCH_ROWS) + 1):
-        v = ws.cell(r, NUMBER_COL).value
-        if isinstance(v, str) and v.strip().rstrip(".").casefold() in {"no", "nomor", "number"}:
-            return r
-    return None
-
-
-def _header_span(ws: Worksheet, header_row: int) -> int:
-    """Baris terakhir header (memperhitungkan merge seperti B9:B10)."""
+def _header_span(ws: Worksheet, header_row: int, number_col: int = NUMBER_COL) -> int:
+    """Baris terakhir header (memperhitungkan merge seperti B9:B10 atau A9:A10)."""
     for rng in ws.merged_cells.ranges:
-        if rng.min_col <= NUMBER_COL <= rng.max_col and rng.min_row == header_row:
+        if rng.min_col <= number_col <= rng.max_col and rng.min_row == header_row:
             return rng.max_row
     return header_row
 
 
-def _row_has_data(ws: Worksheet, r: int) -> bool:
-    return any(ws.cell(r, c).value not in (None, "") for c in range(FIRST_DATA_COL, LAST_DATA_COL + 1))
+def _row_has_data(ws: Worksheet, r: int, start_col: int = FIRST_DATA_COL, end_col: int = LAST_DATA_COL) -> bool:
+    return any(ws.cell(r, c).value not in (None, "") for c in range(start_col, end_col + 1))
 
 
-def _keyed_rows(ws, ws_values, header_row):
-    numbers = _material_numbers(ws, ws_values)
-    start = _header_span(ws, header_row) + 1 if header_row else 1
+def _keyed_rows(ws, ws_values, header_row, number_col: int = NUMBER_COL, max_col: int = LAST_DATA_COL):
+    numbers = _material_numbers(ws, ws_values, number_col)
+    start = _header_span(ws, header_row, number_col) + 1 if header_row else 1
     keyed, no_number, dups = [], [], []
     seen = Counter()
     for r in range(start, ws.max_row + 1):
-        if isinstance(ws.cell(r, NUMBER_COL), MergedCell):
+        if isinstance(ws.cell(r, number_col), MergedCell):
             continue
         if r in numbers:
             n = numbers[r]
@@ -887,32 +946,38 @@ def _keyed_rows(ws, ws_values, header_row):
             if seen[n] == 2:
                 dups.append(n)
             keyed.append(((n, seen[n]), r))
-        elif _row_has_data(ws, r):
+        elif _row_has_data(ws, r, number_col + 1, max_col):
             no_number.append(r)
     return keyed, no_number, dups
 
 
 def match_material_rows(ws_id, ws_id_values, ws_en, ws_en_values) -> RowMatchResult:
-    """Cocokkan baris berdasarkan nomor bahan baku (kolom B).
+    """Cocokkan baris berdasarkan nomor bahan baku/kemas (kolom NO).
 
-    Nomor ganda (mis. ...11, 8, 9) dicocokkan per urutan kemunculan: kemunculan ke-k
+    Nomor ganda dicocokkan per urutan kemunculan: kemunculan ke-k
     nomor N di file Indonesia <-> kemunculan ke-k nomor N di file Inggris.
     Baris tanpa nomor TIDAK dicocokkan."""
     sheet = ws_id.title
-    res = RowMatchResult(_find_header_row(ws_id), _find_header_row(ws_en))
+    id_hr, id_nc = _find_header_info(ws_id)
+    en_hr, en_nc = _find_header_info(ws_en)
+    id_nc = id_nc or NUMBER_COL
+    en_nc = en_nc or NUMBER_COL
+
+    res = RowMatchResult(id_hr, en_hr, id_nc, en_nc)
     if res.id_header_row is None or res.en_header_row is None:
-        res.warnings.append(f"[{sheet}] Header kolom 'NO' pada kolom B tidak ditemukan "
+        res.warnings.append(f"[{sheet}] Header kolom 'NO' tidak ditemukan "
                             f"(ID: {res.id_header_row}, EN: {res.en_header_row}).")
     elif res.id_header_row != res.en_header_row:
         res.warnings.append(f"[{sheet}] Posisi header berbeda (ID baris {res.id_header_row}, "
                             f"EN baris {res.en_header_row}).")
 
-    id_rows, res.rows_without_number_id, id_dups = _keyed_rows(ws_id, ws_id_values, res.id_header_row)
-    en_rows, res.rows_without_number_en, en_dups = _keyed_rows(ws_en, ws_en_values, res.en_header_row)
+    id_rows, res.rows_without_number_id, id_dups = _keyed_rows(ws_id, ws_id_values, res.id_header_row, id_nc, ws_id.max_column)
+    en_rows, res.rows_without_number_en, en_dups = _keyed_rows(ws_en, ws_en_values, res.en_header_row, en_nc, ws_en.max_column)
     for n in sorted(set(id_dups), key=str):
-        res.warnings.append(f"[{sheet}] Nomor bahan baku {n} muncul lebih dari sekali di file Indonesia "
+        res.warnings.append(f"[{sheet}] Nomor bahan {n} muncul lebih dari sekali di file Indonesia "
                             f"- dicocokkan berdasarkan urutan kemunculan.")
     for n in sorted(set(en_dups) - set(id_dups), key=str):
+        res.warnings.append(f"[{sheet}] Nomor bahan {n} muncul lebih dari sekali di file Inggris.")
         res.warnings.append(f"[{sheet}] Nomor bahan baku {n} muncul lebih dari sekali di file Inggris.")
 
     en_map = dict(en_rows)
@@ -1021,6 +1086,72 @@ def _short(v, n=160):
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def merge_structured_description_rich_text(
+    id_value: object,
+    en_value: object,
+    base_font=None,
+) -> CellRichText | None:
+    """Menggabungkan teks deskripsi terstruktur (memuat rincian ukuran/spesifikasi per baris)
+    ke dalam format bilingual line-by-line / section-by-section:
+        Header :/
+        English Header:
+        Uk. X /
+         Size X
+    dengan bagian teks Bahasa Inggris otomatis diformat miring (italic).
+    """
+    if id_value is None or en_value is None:
+        return None
+    id_text = normalize_text(id_value)
+    en_text = normalize_text(en_value)
+    if not id_text or not en_text:
+        return None
+    if is_already_bilingual(id_text, en_text):
+        return None
+
+    raw_lines = [ln.strip() for ln in id_text.split("\n") if ln.strip()]
+    if len(raw_lines) < 2:
+        return None
+
+    # Kelompokkan baris header jika terpisah di awal (misal: "Kantong yang berbahan" dan "PET/LLDPE dengan ukuran :")
+    id_items = []
+    i = 0
+    while i < len(raw_lines):
+        line = raw_lines[i]
+        if (i + 1 < len(raw_lines) and not line.endswith(":") and raw_lines[i + 1].endswith(":")
+                and not re.match(r"^(?:Uk|Size|\d)", line, re.I)):
+            id_items.append(line + " " + raw_lines[i + 1])
+            i += 2
+        else:
+            id_items.append(line)
+            i += 1
+
+    en_clean = re.sub(r"\s+", " ", en_text).strip()
+    pat = re.compile(
+        r"(?=(?:\bUk[\.,]\s*|\bSize\s+|\b(?:Yellow|Gray|Grey|Purple|Brown|White|Black|Blue|Red)\s+with\s+dimensions:|\b\d+um\s*x))",
+        re.I,
+    )
+    en_parts = [p.strip() for p in pat.split(en_clean) if p.strip()]
+    if len(en_parts) == 1:
+        dim_split = re.split(r"(?<=:)\s+", en_parts[0])
+        if len(dim_split) == 2:
+            en_parts = [dim_split[0].strip(), dim_split[1].strip()]
+
+    if len(id_items) != len(en_parts) or len(id_items) < 2:
+        return None
+
+    if_id, if_en = _font_pair(base_font)
+    blocks: list[TextBlock] = []
+    for idx, (id_item, en_part) in enumerate(zip(id_items, en_parts)):
+        is_hdr = id_item.endswith(":")
+        is_last = (idx == len(id_items) - 1)
+        sep_id = "/\n" if is_hdr else "/\n "
+        trailer_en = "\n\n" if (is_hdr or not is_last) else ""
+        blocks.append(TextBlock(font=if_id, text=f"{id_item}{sep_id}"))
+        blocks.append(TextBlock(font=if_en, text=f"{en_part}{trailer_en}"))
+
+    return CellRichText(blocks)
+
+
 def process_excel(id_source, en_source, *, id_name: str | None = None, en_name: str | None = None,
                   include_header: bool = True,
                   progress: Callable[[float, str], None] | None = None) -> ProcessResult:
@@ -1051,12 +1182,11 @@ def process_excel(id_source, en_source, *, id_name: str | None = None, en_name: 
     stats["sheets_processed"] = 0
     stats["sheets_unmatched"] = len(unmatched_id) + len(unmatched_en)
     sheet_details, preview = [], []
-    cols = range(FIRST_DATA_COL, LAST_DATA_COL + 1)
 
     for i, (id_sheet, en_sheet) in enumerate(pairs):
         base = 0.15 + 0.70 * i / len(pairs)
         span = 0.70 / len(pairs)
-        step(base, f"Sheet '{id_sheet}': mencocokkan nomor bahan baku…")
+        step(base, f"Sheet '{id_sheet}': mencocokkan nomor bahan…")
         ws_id, ws_idv = files.wb_id[id_sheet], files.wb_id_values[id_sheet]
         ws_en = files.wb_en_values[en_sheet]          # konten Inggris: nilai (bukan formula)
         ws_en_f = files.wb_en[en_sheet]
@@ -1067,33 +1197,55 @@ def process_excel(id_source, en_source, *, id_name: str | None = None, en_name: 
             errors.append(f"Struktur kolom sheet '{id_sheet}' tidak sesuai (header 'NO' tidak ditemukan) - dilewati.")
             continue
 
-        # Validasi struktur kolom: header C..P harus terisi di kedua file
-        id_hdr = [ws_id.cell(rm.id_header_row, c).value for c in cols]
-        en_hdr = [ws_en.cell(rm.en_header_row, c).value for c in cols]
-        missing = [get_column_letter(c) for c, a, b in zip(cols, id_hdr, en_hdr)
-                   if (a in (None, "")) != (b in (None, ""))]
+        id_hr, id_nc = rm.id_header_row, rm.id_number_col
+        en_hr, en_nc = rm.en_header_row, rm.en_number_col
+
+        # Deteksi rentang kolom data di sheet ID: dari (id_nc + 1) hingga kolom terakhir yang memiliki data / header
+        max_c = id_nc
+        for c in range(id_nc + 1, ws_id.max_column + 1):
+            h_val = ws_id.cell(id_hr, c).value
+            has_hdr = (h_val is not None and str(h_val).strip() != "")
+            has_sample = any(ws_id.cell(r, c).value not in (None, "") for r in range(id_hr + 1, min(id_hr + 15, ws_id.max_row + 1)))
+            if has_hdr or has_sample:
+                max_c = c
+
+        col_mappings = []
+        for c_id in range(id_nc + 1, max_c + 1):
+            offset = c_id - id_nc
+            c_en = en_nc + offset
+            h_id = str(ws_id.cell(id_hr, c_id).value or "").strip()
+            h_en = str(ws_en.cell(en_hr, c_en).value or "").strip() if c_en <= ws_en_f.max_column else ""
+            col_mappings.append((c_id, c_en, h_id, h_en))
+
+        # Validasi struktur kolom: header harus terisi di kedua file
+        missing = [get_column_letter(c_id) for c_id, c_en, h_id, h_en in col_mappings
+                   if bool(h_id) != bool(h_en)]
         if missing:
             warnings.append(f"[{id_sheet}] Struktur header kolom berbeda pada kolom: {', '.join(missing)}.")
 
         targets = list(rm.matches)
         if include_header:
             # Header bisa terdiri dari beberapa baris (mis. B9:B10 merge, P10 berisi sub-judul)
-            id_span = _header_span(ws_id, rm.id_header_row) - rm.id_header_row
-            en_span = _header_span(ws_en_f, rm.en_header_row) - rm.en_header_row
+            id_span = _header_span(ws_id, rm.id_header_row, id_nc) - rm.id_header_row
+            en_span = _header_span(ws_en_f, rm.en_header_row, en_nc) - rm.en_header_row
             for off in reversed(range(min(id_span, en_span) + 1)):
                 targets.insert(0, RowMatch(HEADER_KEY, rm.id_header_row + off, rm.en_header_row + off))
 
         sc = Counter()
         for j, m in enumerate(targets):
-            for c in cols:
-                cell = ws_id.cell(m.id_row, c)
+            for c_id, c_en, h_id, h_en in col_mappings:
+                cell = ws_id.cell(m.id_row, c_id)
                 if isinstance(cell, MergedCell):        # bukan sel kiri-atas merge
                     continue
                 original = cell.value
-                en_val = ws_en.cell(m.en_row, c).value
+                en_val = ws_en.cell(m.en_row, c_en).value if c_en <= ws_en_f.max_column else None
 
-                # Penanganan khusus Kolom F (Food Safety Characteristics) pada baris data
-                if c == 6 and m.key != HEADER_KEY:
+                h_low = h_id.lower()
+                is_safety = ("keamanan pangan" in h_low or "food safety" in h_low)
+                is_reg = ("regulasi" in h_low or "regulation" in h_low)
+
+                # Penanganan khusus Kolom Food Safety Characteristics pada baris data
+                if is_safety and m.key != HEADER_KEY:
                     id_txt = normalize_text(original)
                     en_txt = normalize_text(en_val)
                     if not id_txt and not en_txt:
@@ -1123,21 +1275,54 @@ def process_excel(id_source, en_source, *, id_name: str | None = None, en_name: 
                         })
                     continue
 
-                # Penanganan khusus Kolom G (Regulasi / Regulation) pada baris data:
-                # Jika kolom regulasi dari file Indonesia sudah ada isinya, lewati saja (tidak perlu dibuat ulang)
-                if c == 7 and m.key != HEADER_KEY:
+                # Penanganan khusus Kolom Regulasi pada baris data:
+                if is_reg and m.key != HEADER_KEY:
                     id_txt = normalize_text(original)
                     en_txt = normalize_text(en_val)
                     if not id_txt and not en_txt:
                         sc[EMPTY] += 1
                         continue
-                    if id_txt:
-                        # Sudah diisi di file Indonesia -> lewati, biarkan teks asli apa adanya tanpa dibuat ulang
-                        sc[BILINGUAL_SKIP if (" / " in id_txt) else ID_ONLY] += 1
-                        continue
                     if not id_txt and en_txt:
                         cell.value = make_english_rich_text(en_txt, cell.font)
                         sc[EN_ONLY] += 1
+                        continue
+                    if id_txt and not en_txt:
+                        sc[ID_ONLY] += 1
+                        continue
+                    if is_already_bilingual(id_txt, en_txt):
+                        sc[BILINGUAL_SKIP] += 1
+                        continue
+                    # Jika sudah multi-baris regulasi di file ID, pertahankan asli tanpa diduplikasi
+                    if "\n" in id_txt:
+                        sc[BILINGUAL_SKIP] += 1
+                        continue
+                    # Regulasi tunggal belum bilingual (mis. "Perka BPOM No. 20 Tahun 2019" vs "BPOM Regulation No. 20 of 2019")
+                    cell.value = make_bilingual_rich_text(id_txt, en_txt, SEPARATOR_INLINE, cell.font)
+                    sc[FILLED] += 1
+                    if len(preview) < 400:
+                        preview.append({
+                            "Sheet": id_sheet, "Sel": cell.coordinate,
+                            "NO": m.key[0],
+                            "Status": STATUS_LABELS[FILLED],
+                            "Indonesia (asli)": _short(original), "Inggris": _short(en_val),
+                            "Hasil": f"{id_txt} / {en_txt}",
+                        })
+                    continue
+
+                # Coba format deskripsi terstruktur (rincian ukuran/spesifikasi per baris)
+                if m.key != HEADER_KEY:
+                    structured_rt = merge_structured_description_rich_text(original, en_val, cell.font)
+                    if structured_rt is not None:
+                        cell.value = structured_rt
+                        sc[FILLED] += 1
+                        if len(preview) < 400:
+                            preview.append({
+                                "Sheet": id_sheet, "Sel": cell.coordinate,
+                                "NO": m.key[0],
+                                "Status": STATUS_LABELS[FILLED],
+                                "Indonesia (asli)": _short(original), "Inggris": _short(en_val),
+                                "Hasil": _short("".join(b.text for b in structured_rt), 240),
+                            })
                         continue
 
                 result = merge_bilingual_text(original, en_val)
@@ -1148,7 +1333,7 @@ def process_excel(id_source, en_source, *, id_name: str | None = None, en_name: 
                         errors.append(f"[{id_sheet}] {cell.coordinate}: pengaman menolak penulisan (data ID berubah).")
                         continue
                     id_txt = normalize_text(original)
-                    en_txt = normalize_text(ws_en.cell(m.en_row, c).value)
+                    en_txt = normalize_text(en_val)
                     sep = SEPARATOR_MULTILINE if ("\n" in id_txt or "\n" in en_txt) else SEPARATOR_INLINE
                     cell.value = make_bilingual_rich_text(id_txt, en_txt, sep, cell.font)
                     if len(preview) < 400:
@@ -1156,18 +1341,18 @@ def process_excel(id_source, en_source, *, id_name: str | None = None, en_name: 
                             "Sheet": id_sheet, "Sel": cell.coordinate,
                             "NO": "Header" if m.key == HEADER_KEY else m.key[0],
                             "Status": STATUS_LABELS[result.status],
-                            "Indonesia (asli)": _short(original), "Inggris": _short(ws_en.cell(m.en_row, c).value),
+                            "Indonesia (asli)": _short(original), "Inggris": _short(en_val),
                             "Hasil": _short(result.value, 240),
                         })
                 elif result.status == EN_ONLY:
-                    en_txt = normalize_text(ws_en.cell(m.en_row, c).value)
+                    en_txt = normalize_text(en_val)
                     cell.value = make_english_rich_text(en_txt, cell.font)
                     if len(preview) < 400:
                         preview.append({
                             "Sheet": id_sheet, "Sel": cell.coordinate,
                             "NO": "Header" if m.key == HEADER_KEY else m.key[0],
                             "Status": STATUS_LABELS[result.status],
-                            "Indonesia (asli)": _short(original), "Inggris": _short(ws_en.cell(m.en_row, c).value),
+                            "Indonesia (asli)": _short(original), "Inggris": _short(en_val),
                             "Hasil": _short(result.value, 240),
                         })
                 elif result.status == BILINGUAL_SKIP:
